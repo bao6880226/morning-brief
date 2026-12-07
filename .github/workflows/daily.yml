@@ -1,0 +1,26 @@
+name: 每日晨间简报
+
+on:
+  schedule:
+    # UTC 时间。日本时间 07:50 = UTC 22:50（前一天）
+    - cron: '50 22 * * *'
+  workflow_dispatch:  # 允许手动触发测试
+
+jobs:
+  brief:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: 运行简报脚本
+        env:
+          MAIL_FROM: ${{ secrets.MAIL_FROM }}
+          MAIL_PASSWORD: ${{ secrets.MAIL_PASSWORD }}
+          MAIL_TO: ${{ secrets.MAIL_TO }}
+          SMTP_HOST: ${{ secrets.SMTP_HOST }}
+          SMTP_PORT: ${{ secrets.SMTP_PORT }}
+        run: python brief.py
