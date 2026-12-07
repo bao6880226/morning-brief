@@ -6,9 +6,11 @@ import os
 import re
 import html
 import json
+import time
 import smtplib
 import urllib.parse
 import urllib.request
+import urllib.error
 import xml.etree.ElementTree as ET
 from email.message import EmailMessage
 from email.headerregistry import Address
@@ -32,6 +34,12 @@ FEEDS = [
     ("财经与社会", [
         ("中新网·财经", "https://www.chinanews.com.cn/rss/finance.xml"),
         ("中新网·社会", "https://www.chinanews.com.cn/rss/society.xml"),
+    ]),
+    ("半导体 / 芯片", [
+        ("半导体·产业",  gn("半导体 芯片 产业", "zh-CN", "CN", "CN:zh-Hans")),
+        ("财新·半导体",  gn("site:caixin.com 半导体 芯片", "zh-CN", "CN", "CN:zh-Hans")),
+        ("集微网",       gn("site:ijiwei.com 半导体 芯片", "zh-CN", "CN", "CN:zh-Hans")),
+        ("国际·大厂",    gn("TSMC Nvidia ASML semiconductor when:3d", "en-US", "US", "US:en")),
     ]),
     ("国际视角", [
         ("中新网·国际", "https://www.chinanews.com.cn/rss/world.xml"),
@@ -57,6 +65,12 @@ PER_SOURCE = 4      # 每个源最多取几条
 BLOCK_WORDS = ["惠懂你", "音乐厅", "音乐会", "《", "身边事", "反馈", "倾情", "随笔", "广告", "推广"]
 # 赤峰板块专属：排除「赤峰黄金」股票新闻，保留赤峰本地民生
 CHIFENG_BLOCK = ["赤峰黄金", "大宗交易", "涨停", "个股", "收盘", "股价", "A股"]
+# 半导体板块专属：排除 ETF 基金营销、纯股价行情，保留产业/技术/政策动态
+SEMI_BLOCK = ["ETF", "净申购", "标的指数", "交投升温", "盘中", "涨停", "股价", "收盘", "涨超", "基金"]
+# 标题至少要命中一个行业词，避免财新源混入宏观财经
+SEMI_KEYWORDS = ["半导体", "芯片", "晶圆", "光刻", "封装", "存储", "算力", "良率", "制程",
+                 "IC", "GPU", "CPO", "台积电", "英伟达", "摩尔线程", "代工", "IDM",
+                 "semiconductor", "chip", "TSMC", "Nvidia", "ASML", "wafer", "fab"]
 WMO = {
     0: "晴", 1: "晴间多云", 2: "多云", 3: "阴",
     45: "雾", 48: "雾凇", 51: "毛毛雨", 53: "毛毛雨", 55: "毛毛雨",
@@ -107,9 +121,18 @@ def city_weather(city, lat, lon, tz):
 
 
 def fetch(url):
-    req = urllib.request.Request(url, headers=UA)
-    with urllib.request.urlopen(req, timeout=25) as resp:
-        return resp.read()
+    # Google News 偶发 429 限流，退避重试
+    for attempt in range(3):
+        try:
+            req = urllib.request.Request(url, headers=UA)
+            with urllib.request.urlopen(req, timeout=25) as resp:
+                return resp.read()
+        except urllib.error.HTTPError as e:
+            if e.code == 429 and attempt < 2:
+                time.sleep(3 * (attempt + 1))
+                continue
+            raise
+    raise RuntimeError(f"fetch failed: {url}")
 
 
 def parse_date(text):
@@ -151,6 +174,7 @@ def collect():
                 print(f"[跳过] {source_name}: {e}")
                 continue
             n = 0
+            per_source = 3 if section == "半导体 / 芯片" else PER_SOURCE
             for it in root.findall(".//item"):
                 title_el = it.find("title")
                 if title_el is None or not title_el.text:
@@ -160,6 +184,11 @@ def collect():
                     continue
                 if section == "赤峰 / 内蒙古" and any(w in title for w in CHIFENG_BLOCK):
                     continue
+                if section == "半导体 / 芯片":
+                    if any(w in title for w in SEMI_BLOCK):
+                        continue
+                    if not any(w.lower() in title.lower() for w in SEMI_KEYWORDS):
+                        continue
                 d_el = it.find("pubDate")
                 dt = parse_date(d_el.text) if d_el is not None else None
                 if dt is not None and dt < cutoff:
@@ -176,7 +205,7 @@ def collect():
                 items.append({"title": title, "source": source_name,
                               "link": link, "date": dt})
                 n += 1
-                if n >= PER_SOURCE:
+                if n >= per_source:
                     break
         result[section] = items
     return result
