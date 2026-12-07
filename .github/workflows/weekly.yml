@@ -1,0 +1,35 @@
+name: 周末去哪儿 · 西日本
+
+on:
+  schedule:
+    # 每周五 JST 08:30（= UTC 周四 23:30），与 07:50 晨报错开
+    - cron: '30 23 * * 4'
+  workflow_dispatch:   # 允许手动触发测试
+    inputs:
+      monthly:
+        description: '本次附带「本月特辑」'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  outings:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 设置 Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: 运行出游推荐脚本
+        env:
+          MAIL_FROM: ${{ secrets.MAIL_FROM }}
+          MAIL_PASSWORD: ${{ secrets.MAIL_PASSWORD }}
+          MAIL_TO: ${{ secrets.MAIL_TO }}
+          FORCE_MONTHLY: ${{ inputs.monthly && '1' || '' }}
+        run: python outings.py
