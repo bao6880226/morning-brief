@@ -37,6 +37,11 @@ FEEDS = [
         ("中新网·国际", "https://www.chinanews.com.cn/rss/world.xml"),
         ("参考消息",   gn("site:cankaoxiaoxi.com", "zh-CN", "CN", "CN:zh-Hans")),
     ]),
+    ("赤峰 / 内蒙古", [
+        ("赤峰本地",   gn("赤峰", "zh-CN", "CN", "CN:zh-Hans")),
+        ("内蒙古新闻", gn("site:nmgnews.com.cn 赤峰", "zh-CN", "CN", "CN:zh-Hans")),
+        ("赤峰·民生",  gn("赤峰 降雪 天气 交通 通知", "zh-CN", "CN", "CN:zh-Hans")),
+    ]),
     ("大阪 / 关西本地", [
         ("NHK",       "https://www3.nhk.or.jp/rss/news/cat0.xml"),
         ("大阪·气象", gn("大阪 天気 気象警報", "ja", "JP", "JP:ja")),
@@ -50,6 +55,8 @@ PER_SOURCE = 4      # 每个源最多取几条
 
 # 明显软广 / 节目单 / 生活随笔类标题，过滤掉
 BLOCK_WORDS = ["惠懂你", "音乐厅", "音乐会", "《", "身边事", "反馈", "倾情", "随笔", "广告", "推广"]
+# 赤峰板块专属：排除「赤峰黄金」股票新闻，保留赤峰本地民生
+CHIFENG_BLOCK = ["赤峰黄金", "大宗交易", "涨停", "个股", "收盘", "股价", "A股"]
 WMO = {
     0: "晴", 1: "晴间多云", 2: "多云", 3: "阴",
     45: "雾", 48: "雾凇", 51: "毛毛雨", 53: "毛毛雨", 55: "毛毛雨",
@@ -58,20 +65,44 @@ WMO = {
 }
 
 
-def osaka_weather():
-    """返回大阪当日天气一句话，失败返回空串。"""
-    url = ("https://api.open-meteo.com/v1/forecast?latitude=34.6937&longitude=135.5023"
+def usd_jpy():
+    """USD/JPY 汇率卡片：现价 + 较前一交易日涨跌。失败返回空串。"""
+    try:
+        u = "https://query1.finance.yahoo.com/v8/finance/chart/USDJPY=X?interval=1d&range=5d"
+        d = json.loads(fetch(u).decode())["chart"]["result"][0]
+        m = d["meta"]
+        price = float(m["regularMarketPrice"])
+        closes = [c for c in d["indicators"]["quote"][0]["close"] if c is not None]
+        prev = closes[-2] if len(closes) >= 2 else float(m.get("chartPreviousClose", price))
+        diff = price - prev
+        pct = diff / prev * 100
+        # 中国习惯：涨红跌绿
+        color = "#d32029" if diff >= 0 else "#0a8f3c"
+        arrow = "▲" if diff >= 0 else "▼"
+        ts = datetime.fromtimestamp(m["regularMarketTime"], JST)
+        return (f"美元/日元 <b style='color:{color};font-size:17px;'>{price:.3f}</b> "
+                f"<span style='color:{color};'>{arrow}{abs(diff):.3f} ({abs(pct):.2f}%)</span> "
+                f"<span style='color:#999;font-size:11px;'>· {ts:%m-%d %H:%M} JST · Yahoo Finance</span>")
+    except Exception as e:
+        print(f"[汇率跳过] {e}")
+        return ""
+
+
+def city_weather(city, lat, lon, tz):
+    """返回指定城市当日天气一句话，失败返回空串。"""
+    url = ("https://api.open-meteo.com/v1/forecast?"
+           f"latitude={lat}&longitude={lon}"
            "&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max"
-           "&timezone=Asia%2FTokyo&forecast_days=1")
+           f"&timezone={tz}&forecast_days=1")
     try:
         d = json.loads(fetch(url).decode())["daily"]
         code = d["weather_code"][0]
         desc = WMO.get(code, "天气多变")
         lo, hi = d["temperature_2m_min"][0], d["temperature_2m_max"][0]
         pop = d["precipitation_probability_max"][0]
-        return f"大阪今日{desc}，{lo:.0f}～{hi:.0f}℃，降水概率 {pop}%。（Open-Meteo）"
+        return f"{city}今日{desc}，{lo:.0f}～{hi:.0f}℃，降水概率 {pop}%。（Open-Meteo）"
     except Exception as e:
-        print(f"[天气跳过] {e}")
+        print(f"[天气跳过] {city}: {e}")
         return ""
 
 
@@ -127,6 +158,8 @@ def collect():
                 title = clean_title(title_el.text)
                 if any(w in title for w in BLOCK_WORDS):
                     continue
+                if section == "赤峰 / 内蒙古" and any(w in title for w in CHIFENG_BLOCK):
+                    continue
                 d_el = it.find("pubDate")
                 dt = parse_date(d_el.text) if d_el is not None else None
                 if dt is not None and dt < cutoff:
@@ -157,10 +190,22 @@ def render(data):
         f"<h2 style='font-size:18px;margin:0 0 4px;'>晨间简报 · {NOW:%Y年%m月%d日} {wd}</h2>",
         "<p style='color:#888;font-size:12px;margin:0 0 14px;'>日本时间 07:50 · 官媒与主流信源</p>",
     ]
+    fx = usd_jpy()
+    if fx:
+        parts.append(
+            "<div style='background:#f7f8fa;border:1px solid #e5e7eb;border-radius:8px;"
+            "padding:10px 12px;margin:0 0 14px;font-size:14px;'>"
+            f"<div style='color:#555;font-size:12px;margin-bottom:4px;'>💱 外汇速览</div>{fx}</div>"
+        )
     for section, items in data.items():
         parts.append(f"<h3 style='font-size:15px;margin:18px 0 8px;border-left:3px solid #d33;padding-left:8px;'>{html.escape(section)}</h3>")
-        if section == "大阪 / 关西本地":
-            weather = osaka_weather()
+        city_cfg = {
+            "赤峰 / 内蒙古": ("赤峰", 42.2381, 118.9721, "Asia%2FShanghai"),
+            "大阪 / 关西本地": ("大阪", 34.6937, 135.5023, "Asia%2FTokyo"),
+        }
+        if section in city_cfg:
+            c, la, lo, tz = city_cfg[section]
+            weather = city_weather(c, la, lo, tz)
             if weather:
                 parts.append(f"<p style='background:#f5f7fa;padding:8px 10px;border-radius:6px;margin:0 0 10px;font-size:13px;'>{html.escape(weather)}</p>")
         if not items:
