@@ -1,0 +1,245 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""每日晨间新闻简报：抓取官媒 RSS -> 排版 HTML -> 邮件推送。"""
+
+import os
+import re
+import html
+import json
+import smtplib
+import urllib.parse
+import urllib.request
+import xml.etree.ElementTree as ET
+from email.message import EmailMessage
+from email.headerregistry import Address
+from datetime import datetime, timedelta, timezone
+
+JST = timezone(timedelta(hours=9))
+NOW = datetime.now(JST)
+UA = {"User-Agent": "Mozilla/5.0 (compatible; morning-brief/1.0)"}
+
+# ---- 数据源 ----
+def gn(keyword, hl="zh-CN", gl="CN", ceid="CN:zh-Hans"):
+    q = urllib.parse.quote(keyword)
+    return f"https://news.google.com/rss/search?q={q}&hl={hl}&gl={gl}&ceid={ceid}"
+
+FEEDS = [
+    ("今日要闻", [
+        ("人民日报", gn("site:people.com.cn", "zh-CN", "CN", "CN:zh-Hans")),
+        ("新华社",   gn("site:news.cn", "zh-CN", "CN", "CN:zh-Hans")),
+        ("央视新闻", gn("site:cctv.com", "zh-CN", "CN", "CN:zh-Hans")),
+    ]),
+    ("财经与社会", [
+        ("中新网·财经", "https://www.chinanews.com.cn/rss/finance.xml"),
+        ("中新网·社会", "https://www.chinanews.com.cn/rss/society.xml"),
+    ]),
+    ("国际视角", [
+        ("中新网·国际", "https://www.chinanews.com.cn/rss/world.xml"),
+        ("参考消息",   gn("site:cankaoxiaoxi.com", "zh-CN", "CN", "CN:zh-Hans")),
+    ]),
+    ("大阪 / 关西本地", [
+        ("NHK",       "https://www3.nhk.or.jp/rss/news/cat0.xml"),
+        ("大阪·气象", gn("大阪 天気 気象警報", "ja", "JP", "JP:ja")),
+        ("大阪·交通", gn("大阪 電車 運行情報", "ja", "JP", "JP:ja")),
+        ("大阪·市政", gn("大阪市 大阪府 発表", "ja", "JP", "JP:ja")),
+    ]),
+]
+
+MAX_AGE_HOURS = 40  # 只保留近 40 小时内的条目
+PER_SOURCE = 4      # 每个源最多取几条
+
+# 明显软广 / 节目单 / 生活随笔类标题，过滤掉
+BLOCK_WORDS = ["惠懂你", "音乐厅", "音乐会", "《", "身边事", "反馈", "倾情", "随笔", "广告", "推广"]
+WMO = {
+    0: "晴", 1: "晴间多云", 2: "多云", 3: "阴",
+    45: "雾", 48: "雾凇", 51: "毛毛雨", 53: "毛毛雨", 55: "毛毛雨",
+    61: "小雨", 63: "中雨", 65: "大雨", 71: "小雪", 73: "中雪", 75: "大雪",
+    80: "阵雨", 81: "阵雨", 82: "强阵雨", 95: "雷阵雨", 96: "雷阵雨", 99: "雷阵雨",
+}
+
+
+def osaka_weather():
+    """返回大阪当日天气一句话，失败返回空串。"""
+    url = ("https://api.open-meteo.com/v1/forecast?latitude=34.6937&longitude=135.5023"
+           "&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max"
+           "&timezone=Asia%2FTokyo&forecast_days=1")
+    try:
+        d = json.loads(fetch(url).decode())["daily"]
+        code = d["weather_code"][0]
+        desc = WMO.get(code, "天气多变")
+        lo, hi = d["temperature_2m_min"][0], d["temperature_2m_max"][0]
+        pop = d["precipitation_probability_max"][0]
+        return f"大阪今日{desc}，{lo:.0f}～{hi:.0f}℃，降水概率 {pop}%。（Open-Meteo）"
+    except Exception as e:
+        print(f"[天气跳过] {e}")
+        return ""
+
+
+def fetch(url):
+    req = urllib.request.Request(url, headers=UA)
+    with urllib.request.urlopen(req, timeout=25) as resp:
+        return resp.read()
+
+
+def parse_date(text):
+    if not text:
+        return None
+    text = text.strip()
+    fmts = [
+        "%a, %d %b %Y %H:%M:%S %z",
+        "%a, %d %b %Y %H:%M:%S %Z",
+        "%Y-%m-%d",
+        "%Y-%m-%d %H:%M:%S",
+    ]
+    for f in fmts:
+        try:
+            d = datetime.strptime(text, f)
+            if d.tzinfo is None:
+                d = d.replace(tzinfo=JST)
+            return d.astimezone(JST)
+        except ValueError:
+            continue
+    return None
+
+
+def clean_title(t):
+    t = html.unescape(t or "").strip()
+    t = re.sub(r"\s+", " ", t)
+    return t
+
+
+def collect():
+    result = {}
+    cutoff = NOW - timedelta(hours=MAX_AGE_HOURS)
+    for section, sources in FEEDS:
+        items = []
+        for source_name, url in sources:
+            try:
+                root = ET.fromstring(fetch(url))
+            except Exception as e:
+                print(f"[跳过] {source_name}: {e}")
+                continue
+            n = 0
+            for it in root.findall(".//item"):
+                title_el = it.find("title")
+                if title_el is None or not title_el.text:
+                    continue
+                title = clean_title(title_el.text)
+                if any(w in title for w in BLOCK_WORDS):
+                    continue
+                d_el = it.find("pubDate")
+                dt = parse_date(d_el.text) if d_el is not None else None
+                if dt is not None and dt < cutoff:
+                    continue
+                # Google News 标题形如 "标题 - 来源"，去掉尾部来源
+                title = re.sub(r"\s+-\s+[^-]{2,30}$", "", title)
+                # 日文来源括号，如 "...（オリコン）"
+                title = re.sub(r"（[^）]{2,20}）$", "", title)
+                # 同板块内去重
+                if any(t["title"] == title for t in items):
+                    continue
+                link_el = it.find("link")
+                link = (link_el.text or "").strip() if link_el is not None else ""
+                items.append({"title": title, "source": source_name,
+                              "link": link, "date": dt})
+                n += 1
+                if n >= PER_SOURCE:
+                    break
+        result[section] = items
+    return result
+
+
+def render(data):
+    wd = ["星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日"][NOW.weekday()]
+    parts = [
+        "<div style='font-family:-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif;"
+        "font-size:15px;line-height:1.7;color:#222;'>",
+        f"<h2 style='font-size:18px;margin:0 0 4px;'>晨间简报 · {NOW:%Y年%m月%d日} {wd}</h2>",
+        "<p style='color:#888;font-size:12px;margin:0 0 14px;'>日本时间 07:50 · 官媒与主流信源</p>",
+    ]
+    for section, items in data.items():
+        parts.append(f"<h3 style='font-size:15px;margin:18px 0 8px;border-left:3px solid #d33;padding-left:8px;'>{html.escape(section)}</h3>")
+        if section == "大阪 / 关西本地":
+            weather = osaka_weather()
+            if weather:
+                parts.append(f"<p style='background:#f5f7fa;padding:8px 10px;border-radius:6px;margin:0 0 10px;font-size:13px;'>{html.escape(weather)}</p>")
+        if not items:
+            parts.append("<p style='color:#999;font-size:13px;'>（暂无更新）</p>")
+            continue
+        parts.append("<ol style='margin:0;padding-left:20px;'>")
+        for it in items:
+            title = html.escape(it["title"])
+            src = html.escape(it["source"])
+            link = html.escape(it["link"], quote=True)
+            if link:
+                title = f"<a href='{link}' style='color:#06c;text-decoration:none;'>{title}</a>"
+            parts.append(f"<li style='margin-bottom:8px;'>{title} <span style='color:#999;font-size:12px;'>({src})</span></li>")
+        parts.append("</ol>")
+    parts.append("<p style='color:#aaa;font-size:12px;margin-top:20px;'>以上为今日晨间简报</p></div>")
+    return "".join(parts)
+
+
+def push(title, content):
+    """通过 SMTP 发送 HTML 邮件。所需环境变量在 README 中说明。"""
+    sender = os.environ.get("MAIL_FROM")
+    password = os.environ.get("MAIL_PASSWORD")
+    recipient = os.environ.get("MAIL_TO") or sender
+    smtp_host = os.environ.get("SMTP_HOST", "")
+    smtp_port = int(os.environ.get("SMTP_PORT", "465"))
+
+    if not sender or not password:
+        print("[提示] 未设置 MAIL_FROM / MAIL_PASSWORD，仅输出 HTML 预览")
+        return False
+
+    # 未显式指定 host 时，按邮箱域名推断
+    if not smtp_host:
+        domain = sender.split("@")[-1].lower()
+        smtp_map = {
+            "qq.com": "smtp.qq.com", "foxmail.com": "smtp.qq.com",
+            "163.com": "smtp.163.com", "126.com": "smtp.126.com",
+            "gmail.com": "smtp.gmail.com", "outlook.com": "smtp-mail.outlook.com",
+            "hotmail.com": "smtp-mail.outlook.com", "yahoo.co.jp": "smtp.mail.yahoo.co.jp",
+        }
+        smtp_host = smtp_map.get(domain)
+        if not smtp_host:
+            print(f"[错误] 无法识别邮箱域名 {domain}，请设置 SMTP_HOST")
+            return False
+        if smtp_port == 465 and domain in ("outlook.com", "hotmail.com", "yahoo.co.jp"):
+            smtp_port = 587
+
+    msg = EmailMessage()
+    msg["Subject"] = title
+    msg["From"] = Address(addr_spec=sender)
+    msg["To"] = Address(addr_spec=recipient)
+    msg.set_content("请使用支持 HTML 的邮箱客户端查看本邮件。")
+    msg.add_alternative(content, subtype="html")
+
+    try:
+        if smtp_port == 465:
+            with smtplib.SMTP_SSL(smtp_host, smtp_port, timeout=25) as s:
+                s.login(sender, password)
+                s.send_message(msg)
+        else:
+            with smtplib.SMTP(smtp_host, smtp_port, timeout=25) as s:
+                s.starttls()
+                s.login(sender, password)
+                s.send_message(msg)
+        print(f"[推送结果] 邮件已发送至 {recipient}")
+        return True
+    except Exception as e:
+        print(f"[推送失败] {type(e).__name__}: {e}")
+        return False
+
+
+def main():
+    data = collect()
+    content = render(data)
+    with open("brief_preview.html", "w", encoding="utf-8") as f:
+        f.write(content)
+    total = sum(len(v) for v in data.values())
+    print(f"[抓取完成] 共 {total} 条，预览已写入 brief_preview.html")
+    push(f"晨间简报 {NOW:%m月%d日}", content)
+
+
+if __name__ == "__main__":
+    main()
