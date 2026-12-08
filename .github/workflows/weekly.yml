@@ -2,8 +2,9 @@ name: 周末去哪儿 · 西日本
 
 on:
   schedule:
-    # 每周五 JST 08:30（= UTC 周四 23:30），与 07:50 晨报错开
-    - cron: '30 23 * * 4'
+    # 目标：每周五 JST 08:30。因 GitHub 定时任务会排队延迟，
+    # 提前到 JST 周五 05:10（UTC 周四 20:10）启动，由脚本等到 08:30 再发信。
+    - cron: '10 20 * * 4'
   workflow_dispatch:   # 允许手动触发测试
     inputs:
       monthly:
