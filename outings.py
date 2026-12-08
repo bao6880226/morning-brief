@@ -352,7 +352,27 @@ def push(title, content):
         return False
 
 
+def wait_for_target(hour, minute, max_wait_hours=3.5):
+    """GitHub Actions 的 schedule 会排队延迟。提前启动后等到目标时刻再发信。
+    仅在 GitHub Actions 环境生效，本地运行不受影响。"""
+    if os.environ.get("GITHUB_ACTIONS") != "true":
+        return "local"
+    target = NOW.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    wait = (target - NOW).total_seconds()
+    if wait <= 0:
+        print(f"[补发] 已过目标 {hour:02d}:{minute:02d}（当前 {NOW:%H:%M}），立即发送")
+        return "late"
+    if wait > max_wait_hours * 3600:
+        print(f"[提前] 距目标 {wait/60:.0f} 分钟超出等待上限，立即发送")
+        return "early"
+    print(f"[等待] 当前 {NOW:%H:%M}，等到 {hour:02d}:{minute:02d} 再发送（约 {wait/60:.0f} 分钟）")
+    time.sleep(wait)
+    print(f"[准点] 已到 {datetime.now(JST):%H:%M}，开始执行")
+    return "on_time"
+
+
 def main():
+    wait_for_target(8, 30)
     print(f"[运行] {NOW:%Y-%m-%d %H:%M} JST | 本周末 {SAT} ~ {SUN} | 月度特辑={IS_MONTHLY}")
     data = collect()
     total = sum(len(v) for v in data.values())
